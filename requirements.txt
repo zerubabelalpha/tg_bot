@@ -1,5 +1,5 @@
 python-telegram-bot==22.0
 asyncpg
-redis
+apscheduler>=3.10
 starlette
 uvicorn[standard]
