@@ -1,4 +1,5 @@
 python-telegram-bot==22.0
 asyncpg
 redis
-python-dotenv
+starlette
+uvicorn[standard]
