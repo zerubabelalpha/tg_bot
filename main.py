@@ -68,6 +68,7 @@ DATABASE_URL   = os.environ.get("DATABASE_URL", "")
 # Conversation states
 AWAITING_TASKS   = 1
 AWAITING_JOURNAL = 2
+CONFIRM_CLEAR    = 10
 
 # ─────────────────────────────────────────────────────────────
 #  Globals
@@ -158,12 +159,20 @@ def task_checkin_keyboard(tasks, day: date) -> InlineKeyboardMarkup:
 async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user = update.effective_user
     async with db_pool.acquire() as c:
+        existing = await c.fetchrow(
+            "SELECT user_id FROM users WHERE user_id=$1", user.id
+        )
+        if existing:
+            await update.message.reply_text(
+                "✅ You're already registered!\n\n"
+                "Use /tasks to set today's tasks, or /mystats to check your progress.",
+            )
+            return
         await c.execute(
             """
             INSERT INTO users(user_id, username, first_name)
             VALUES($1,$2,$3)
-            ON CONFLICT(user_id) DO UPDATE
-              SET username=$2, first_name=$3
+            ON CONFLICT(user_id) DO NOTHING
             """,
             user.id, user.username, user.first_name,
         )
@@ -273,10 +282,25 @@ async def cmd_tasks(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def tasks_received(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    lines = [l.strip() for l in update.message.text.strip().splitlines() if l.strip()]
+    raw = update.message.text.strip()
+    if not raw:
+        await update.message.reply_text("❌ Message is empty. Send at least one task.")
+        return AWAITING_TASKS
+
+    lines = [l.strip() for l in raw.splitlines() if l.strip()]
     if not lines:
+        await update.message.reply_text("❌ I didn't catch any tasks. Try again or /cancel.")
+        return AWAITING_TASKS
+
+    # Validate word count per task (max 50 words)
+    too_long = [l for l in lines if len(l.split()) > 50]
+    if too_long:
+        culprit = too_long[0][:60] + ("…" if len(too_long[0]) > 60 else "")
         await update.message.reply_text(
-            "❌ I didn't catch any tasks. Try again or /cancel."
+            f"❌ Each task must be *50 words or fewer*.\n\n"
+            f"This one is too long:\n_{culprit}_\n\n"
+            "Please shorten it and try again.",
+            parse_mode="Markdown",
         )
         return AWAITING_TASKS
 
@@ -318,8 +342,25 @@ async def freetext_tasks(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if user_id not in awaiting:
         return  # not expecting tasks — ignore
 
-    lines = [l.strip() for l in update.message.text.strip().splitlines() if l.strip()]
+    raw = update.message.text.strip()
+    if not raw:
+        await update.message.reply_text("❌ Message is empty. Send at least one task.")
+        return
+
+    lines = [l.strip() for l in raw.splitlines() if l.strip()]
     if not lines:
+        return
+
+    # Validate word count per task (max 50 words)
+    too_long = [l for l in lines if len(l.split()) > 50]
+    if too_long:
+        culprit = too_long[0][:60] + ("…" if len(too_long[0]) > 60 else "")
+        await update.message.reply_text(
+            f"❌ Each task must be *50 words or fewer*.\n\n"
+            f"This one is too long:\n_{culprit}_\n\n"
+            "Please shorten it and try again.",
+            parse_mode="Markdown",
+        )
         return
 
     lines = lines[:7]
@@ -464,10 +505,25 @@ async def journal_received(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not day_iso:
         return ConversationHandler.END
 
+    entry = update.message.text.strip()
+    if not entry:
+        await update.message.reply_text("❌ Journal entry can't be empty. Write something, or /skip.")
+        context.user_data["pending_journal_date"] = day_iso   # restore so they can retry
+        return AWAITING_JOURNAL
+
+    word_count = len(entry.split())
+    if word_count > 500:
+        await update.message.reply_text(
+            f"❌ Your journal is *{word_count} words* — the limit is *500 words*.\n\n"
+            "Please trim it a bit and send again, or /skip.",
+            parse_mode="Markdown",
+        )
+        context.user_data["pending_journal_date"] = day_iso   # restore so they can retry
+        return AWAITING_JOURNAL
+
     day     = date.fromisoformat(day_iso)
     ws      = week_monday(day)
     user_id = update.effective_user.id
-    entry   = update.message.text.strip()
 
     async with db_pool.acquire() as c:
         await c.execute(
@@ -500,6 +556,44 @@ async def cmd_cancel(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 # ─────────────────────────────────────────────────────────────
+#  /clearhistory  — wipe all data for this user
+# ─────────────────────────────────────────────────────────────
+
+async def cmd_clearhistory(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await update.message.reply_text(
+        "⚠️ *This will permanently delete all your data:*\n\n"
+        "• Every task from every day\n"
+        "• Every journal entry\n"
+        "• Your entire history\n\n"
+        "This *cannot be undone*.\n\n"
+        "Type *DELETE* to confirm, or /cancel to go back.",
+        parse_mode="Markdown",
+    )
+    return CONFIRM_CLEAR
+
+
+async def confirm_clear(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if update.message.text.strip() != "DELETE":
+        await update.message.reply_text(
+            "❌ That doesn't match. Type exactly *DELETE* to confirm, or /cancel.",
+            parse_mode="Markdown",
+        )
+        return CONFIRM_CLEAR
+
+    user_id = update.effective_user.id
+    async with db_pool.acquire() as c:
+        await c.execute("DELETE FROM journals    WHERE user_id=$1", user_id)
+        await c.execute("DELETE FROM daily_tasks WHERE user_id=$1", user_id)
+
+    await update.message.reply_text(
+        "🗑 Done. All your tasks and journals have been deleted.\n\n"
+        "You're starting fresh — I'll see you tomorrow morning at *8 AM* 🌅",
+        parse_mode="Markdown",
+    )
+    return ConversationHandler.END
+
+
+# ─────────────────────────────────────────────────────────────
 #  Sunday weekly report  (21:30 UTC every Sunday)
 # ─────────────────────────────────────────────────────────────
 async def weekly_report(user_id: int):
@@ -521,18 +615,32 @@ async def weekly_report(user_id: int):
         )
 
     if not tasks:
+        # No tasks at all this week — skip silently, no message
+        return
+
+    # Only generate the report if all 7 days have at least one task recorded
+    days_with_tasks = {t["task_date"] for t in tasks}
+    full_week = {ws + timedelta(i) for i in range(7)}
+    missing_days = full_week - days_with_tasks
+    if missing_days:
         try:
+            missing_names = ", ".join(
+                (ws + timedelta(i)).strftime("%A")
+                for i in range(7)
+                if (ws + timedelta(i)) in missing_days
+            )
             await application.bot.send_message(
                 chat_id=user_id,
                 text=(
                     "🗓 *Weekly Report*\n\n"
-                    "You didn't set any tasks this week — no data to report.\n"
-                    "Start fresh on Monday with /tasks! 💪"
+                    f"You didn't log tasks on: *{missing_names}*.\n\n"
+                    "A full report needs all 7 days of data. "
+                    "Keep at it next week — consistency is everything! 💪"
                 ),
                 parse_mode="Markdown",
             )
         except Exception as e:
-            logger.warning(f"weekly_report (no tasks) for {user_id}: {e}")
+            logger.warning(f"weekly_report (incomplete week) for {user_id}: {e}")
         return
 
     # Aggregate by day
@@ -1028,6 +1136,19 @@ journal_conv = ConversationHandler(
     per_chat=True,
 )
 
+# Clear history conversation — requires typing DELETE to confirm
+clear_conv = ConversationHandler(
+    entry_points=[CommandHandler("clearhistory", cmd_clearhistory)],
+    states={
+        CONFIRM_CLEAR: [
+            MessageHandler(filters.TEXT & ~filters.COMMAND, confirm_clear)
+        ]
+    },
+    fallbacks=[CommandHandler("cancel", cmd_cancel)],
+    per_user=True,
+    per_chat=True,
+)
+
 application.add_handler(CommandHandler("start", cmd_start))
 application.add_handler(CommandHandler("mystats", cmd_mystats))
 application.add_handler(CommandHandler("history", cmd_history))
@@ -1035,6 +1156,7 @@ application.add_handler(CommandHandler("journals", cmd_journals))
 application.add_handler(CommandHandler("download", cmd_download))
 application.add_handler(tasks_conv)
 application.add_handler(journal_conv)
+application.add_handler(clear_conv)
 application.add_handler(CallbackQueryHandler(cb_tick,          pattern=r"^tick\|"))
 application.add_handler(CallbackQueryHandler(cb_history_week,  pattern=r"^hist\|"))
 application.add_handler(CallbackQueryHandler(cb_history_back,  pattern=r"^hist_back$"))
@@ -1070,13 +1192,14 @@ async def lifespan(app):
     logger.info(f"Webhook set → {WEBHOOK_URL}")
 
     await application.bot.set_my_commands([
-        ("start",    "Register and see how the bot works"),
-        ("tasks",    "Set or replace today's tasks"),
-        ("mystats",  "This week's progress"),
-        ("history",  "Browse past weeks"),
-        ("journals", "Read your journal entries"),
-        ("download", "Export all your data as a text file"),
-        ("skip",     "Skip writing today's journal"),
+        ("start",        "Register and see how the bot works"),
+        ("tasks",        "Set or replace today's tasks"),
+        ("mystats",      "This week's progress"),
+        ("history",      "Browse past weeks"),
+        ("journals",     "Read your journal entries"),
+        ("download",     "Export all your data as a text file"),
+        ("skip",         "Skip writing today's journal"),
+        ("clearhistory", "Permanently delete all your data"),
     ])
     logger.info("Bot commands registered.")
 
