@@ -3,3 +3,4 @@ asyncpg
 apscheduler>=3.10
 starlette
 uvicorn[standard]
+httpx

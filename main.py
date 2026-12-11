@@ -31,6 +31,7 @@ from contextlib import asynccontextmanager
 from datetime import date, datetime, timedelta, timezone
 
 import asyncpg
+import httpx
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from starlette.applications import Starlette
 from starlette.requests import Request
@@ -64,6 +65,11 @@ WEBHOOK_URL    = os.environ["WEBHOOK_URL"]
 WEBHOOK_SECRET = os.environ.get("WEBHOOK_SECRET", "change-me-in-prod")
 WEBHOOK_PATH   = "/telegram"
 DATABASE_URL   = os.environ.get("DATABASE_URL", "")
+
+# Base URL of this server for self-pinging (strip trailing slash).
+# Defaults to everything before "/telegram" in WEBHOOK_URL.
+_default_self = WEBHOOK_URL.removesuffix("/telegram").rstrip("/")
+SELF_URL = os.environ.get("SELF_URL", _default_self)
 
 # Conversation states
 AWAITING_TASKS   = 1
@@ -553,6 +559,40 @@ async def cmd_skip(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def cmd_cancel(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text("↩️ Cancelled.")
     return ConversationHandler.END
+
+
+# ─────────────────────────────────────────────────────────────
+#  /wake  — ping the server to pull it out of idle sleep
+# ─────────────────────────────────────────────────────────────
+async def cmd_wake(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    # Send a "loading" message first so the user sees immediate feedback
+    loading_msg = await update.message.reply_text("⏳ Waking up the server...")
+
+    try:
+        async with httpx.AsyncClient(timeout=15) as client:
+            resp = await client.get(f"{SELF_URL}/")
+        if resp.status_code == 200:
+            await loading_msg.edit_text(
+                "✅ *Server is awake and ready!*\n\n"
+                "You can now use all commands normally.",
+                parse_mode="Markdown",
+            )
+        else:
+            await loading_msg.edit_text(
+                f"⚠️ Server responded with status *{resp.status_code}*.\n"
+                "It may still be starting — wait a few seconds and try again.",
+                parse_mode="Markdown",
+            )
+    except httpx.TimeoutException:
+        await loading_msg.edit_text(
+            "⏱ The server is taking too long to respond — it might still be "
+            "spinning up. Wait 10–15 seconds and try /wake again.",
+        )
+    except Exception as e:
+        logger.warning(f"wake ping failed: {e}")
+        await loading_msg.edit_text(
+            "❌ Could not reach the server. Try again in a moment.",
+        )
 
 
 # ─────────────────────────────────────────────────────────────
@@ -1150,6 +1190,7 @@ clear_conv = ConversationHandler(
 )
 
 application.add_handler(CommandHandler("start", cmd_start))
+application.add_handler(CommandHandler("wake", cmd_wake))
 application.add_handler(CommandHandler("mystats", cmd_mystats))
 application.add_handler(CommandHandler("history", cmd_history))
 application.add_handler(CommandHandler("journals", cmd_journals))
@@ -1193,6 +1234,7 @@ async def lifespan(app):
 
     await application.bot.set_my_commands([
         ("start",        "Register and see how the bot works"),
+        ("wake",         "Wake the server if it went idle"),
         ("tasks",        "Set or replace today's tasks"),
         ("mystats",      "This week's progress"),
         ("history",      "Browse past weeks"),
